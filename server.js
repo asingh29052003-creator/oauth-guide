@@ -113,7 +113,7 @@ function finalize(raw, app, fetched0, searched0, stats) {
     const url = String(e.source_url || '');
     const n = norm(url);
     const opened = fetched.has(n), listed = searched.has(n);
-    if (!/^https:\/\//.test(url) || (!opened && !listed)) { g._dropped.push(e.id + ' (' + url.slice(0, 60) + ')'); continue; }
+    if (!(process.env.TEST_ALLOW_LOCAL === '1' ? /^https?:\/\//.test(url) : /^https:\/\//.test(url)) || (!opened && !listed)) { g._dropped.push(e.id + ' (' + url.slice(0, 60) + ')'); continue; }
     const id = 'E' + (ev.length + 1); map[e.id] = id;
     ev.push({
       id, claim: String(e.claim || ''), source_url: url,
@@ -265,68 +265,76 @@ function geminiText(j) {
   if (!out.length) walk(j, o => { if (typeof o.text === 'string' && o.text.length > 200) out.push(o.text); });
   return out.join('\n');
 }
+// ---- Gemini path: Gemini proposes official-doc URLs, OUR SERVER fetches them, Gemini writes only from those pages.
+function isPublicHttps(u) {
+  if (process.env.TEST_ALLOW_LOCAL === '1') return /^https?:\/\//.test(u); // tests only
+  try {
+    const x = new URL(u); const h = x.hostname.toLowerCase();
+    return x.protocol === 'https:' && h.includes('.') && !/^[\d.]+$/.test(h) && !h.includes(':') && !/(^|\.)(localhost|local|internal|lan|home)$/.test(h);
+  } catch { return false; }
+}
+function htmlToText(h) {
+  return String(h).replace(/<(script|style|noscript|svg|nav|footer|header)[\s\S]*?<\/\1>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|br|section)>/gi, '\n').replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t\f\r]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+}
+async function fetchPage(u) {
+  const r = await fetch(u, { redirect: 'follow', signal: AbortSignal.timeout(12000), headers: { 'user-agent': 'Mozilla/5.0 (compatible; OAuthGuideBot/1.0)', accept: 'text/html,text/plain,*/*' } });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  if (!isPublicHttps(r.url)) throw new Error('redirected off public https');
+  const ct = r.headers.get('content-type') || '';
+  if (!/text\/|json|xml/.test(ct)) throw new Error('not text');
+  const raw = (await r.text()).slice(0, 900000);
+  const text = /html|xml/.test(ct) ? htmlToText(raw) : raw;
+  return { final: r.url, text };
+}
+async function geminiCall(body) {
+  const res = await fetch(GBASE + '/v1beta/interactions', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': GKEY },
+    signal: AbortSignal.timeout(200000), body: JSON.stringify({ model: GMODEL, ...body }),
+  });
+  if (!res.ok) throw new Error('Gemini API ' + res.status + ': ' + (await res.text()).slice(0, 300));
+  return res.json();
+}
 async function runGemini(app, emit) {
   const fetched = new Set(), searched = new Set(); const stats = { searches: 0 };
-  const hb = setInterval(() => emit({ type: 'status', kind: 'think', msg: 'Researching: searching and reading documentation…' }), 7000);
+  const hb = setInterval(() => emit({ type: 'status', kind: 'think', msg: 'Researching…' }), 7000);
   try {
-    const res = await fetch(GBASE + '/v1beta/interactions', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': GKEY },
-      signal: AbortSignal.timeout(240000),
-      body: JSON.stringify({ model: GMODEL, input: prompt(app), tools: [{ type: 'url_context' }, { type: 'google_search' }] }),
+    // 1. Ask Gemini (with Google Search) which pages matter. We do not trust these as evidence yet.
+    const j1 = await geminiCall({
+      input: `For the app "${app}", find the exact https URLs of the pages most useful for learning how a developer creates an OAuth app with this provider and gets it approved: the official developer docs (creating an app, OAuth flow, scopes, app review/verification/publishing, any stated review time), Composio's docs page for this app if one exists (docs.composio.dev/toolkits/...), and up to 2 developer-community posts about review waits. Use Google Search to find real, current URLs. Reply with ONLY a JSON array of up to 10 URL strings, nothing else.`,
+      tools: [{ type: 'google_search' }],
     });
-    if (!res.ok) throw new Error('Gemini API ' + res.status + ': ' + (await res.text()).slice(0, 300));
-    const j = await res.json();
-    LASTDBG = trunc(j);
-    const q = new Set();
-    walk(j, o => {
-      const t = String(o.type || '');
-      for (const k of ['url', 'retrieved_url', 'retrievedUrl', 'uri']) {
-        const u = o[k]; if (typeof u === 'string' && /^https:\/\//.test(u)) {
-          if (/url_context/.test(t) || k.startsWith('retrieved')) fetched.add(u); else searched.add(u);
-        }
-      }
-      if (Array.isArray(o.queries)) o.queries.forEach(x => q.add(String(x)));
-      if (Array.isArray(o.webSearchQueries)) o.webSearchQueries.forEach(x => q.add(String(x)));
+    const qs = new Set();
+    walk(j1, o => { if (Array.isArray(o.queries)) o.queries.forEach(x => qs.add(String(x))); });
+    stats.searches = qs.size; qs.forEach(x => emit({ type: 'status', kind: 'search', msg: 'Searched: ' + x }));
+    const t1 = geminiText(j1);
+    const cand = [...new Set((t1.match(/https?:\/\/[^\s"'\\<>)\]]+/g) || []).map(u => u.replace(/[.,;]+$/, '')))].filter(isPublicHttps).slice(0, 10);
+    if (!cand.length) throw new Error('The search step returned no usable page addresses for "' + app + '". Try the company website instead of the app name.');
+    // 2. OUR server fetches each page. Only pages that really came back count as evidence.
+    const pages = [];
+    const got = await Promise.allSettled(cand.map(u => fetchPage(u).then(p => ({ u, ...p }))));
+    got.forEach((g, i) => {
+      if (g.status !== 'fulfilled') { emit({ type: 'status', kind: 'read', msg: 'Could not open: ' + cand[i] }); return; }
+      const { u, final, text } = g.value; if (text.length < 400) { emit({ type: 'status', kind: 'read', msg: 'Page had no readable text: ' + u }); return; }
+      fetched.add(u); fetched.add(final); searched.add(u); searched.add(final);
+      pages.push({ url: final === u ? u : u, text: text.slice(0, 14000), truncated: text.length > 14000 });
+      emit({ type: 'status', kind: 'read', msg: 'Read: ' + u });
     });
-    // Tool-result steps: harvest every https address inside any step that is NOT the model's own text.
-    // (The model's own output never counts as evidence that a page was retrieved.)
-    const steps0 = j.steps || j.outputs || j.output || [];
-    (Array.isArray(steps0) ? steps0 : [steps0]).forEach(st => {
-      const t = String((st && (st.type || st.role)) || '');
-      if (/model_output|^text$|thought|user_input|^model$/.test(t)) return;
-      const urls = JSON.stringify(st).match(/https:\/\/[^\s"'\\<>)]+/g) || [];
-      urls.forEach(u => { u = u.replace(/[.,;]+$/, ''); if (/url_context/.test(t)) fetched.add(u); else searched.add(u); });
+    if (!pages.length) throw new Error('None of the pages found could be opened, so nothing can be shown. Try again or use another app name.');
+    emit({ type: 'status', kind: 'check', msg: 'Writing the guide from ' + pages.length + ' retrieved pages…' });
+    // 3. Gemini writes the guide from ONLY those pages (no tools).
+    const src = pages.map((p, i) => `[SOURCE ${i + 1}] URL: ${p.url}${p.truncated ? '\n(TRUNCATED: only the first part of this page was provided, so set fetched_fully to false for it)' : ''}\n${p.text}`).join('\n\n----\n\n');
+    const j2 = await geminiCall({
+      input: prompt(app) + `\n\nIMPORTANT OVERRIDE: You cannot browse or search. Use ONLY the source pages below, which our server already retrieved. Every entry in "evidence" must use the exact URL of one of these sources as source_url and nothing else. If a fact is not stated in these pages, put it in not_documented instead of guessing. Never invent URLs.\n\nSOURCE PAGES:\n\n${src}`,
     });
-    // Search tools often return redirect links; follow them (no body read) to the real page address.
-    for (const u of [...searched, ...fetched].filter(u => /grounding-api-redirect|vertexaisearch|\/redirect/i.test(u)).slice(0, 25)) {
-      try {
-        const r = await fetch(u, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(6000) });
-        const loc = r.headers.get('location'); if (loc && /^https:\/\//.test(loc)) searched.add(loc);
-      } catch (e) {}
-    }
-    stats.searches = q.size;
-    q.forEach(x => emit({ type: 'status', kind: 'search', msg: 'Searched: ' + x }));
-    fetched.forEach(u => emit({ type: 'status', kind: 'read', msg: 'Read: ' + u }));
-    emit({ type: 'status', kind: 'check', msg: 'Checking the draft against the rules…' });
-    if (!fetched.size && !searched.size) {
-      const shape = x => Array.isArray(x) ? '[' + (x.length ? shape(x[0]) : '') + ']' : (x && typeof x === 'object') ? '{' + Object.keys(x).slice(0, 12).map(k => k + ':' + shape(x[k])).join(',') + '}' : typeof x;
-      const msg = 'No retrieved pages found in the Gemini reply. Response shape: ' + shape(j.steps || j.outputs || j.output || j).slice(0, 700);
-      console.log(msg); throw new Error(msg);
-    }
-    const finalText = geminiText(j);
+    const finalText = geminiText(j2);
     const m = finalText.match(/```json\s*([\s\S]*?)```/);
     let raw; try { raw = JSON.parse(m ? m[1] : finalText.slice(finalText.indexOf('{'), finalText.lastIndexOf('}') + 1)); } catch { throw new Error('The agent’s reply was not a usable guide.'); }
     const g = finalize(raw, app, fetched, searched, stats);
     const errs = strictCheck(g);
-    if (errs.length) {
-      const cited = (raw.evidence || []).map(e => e && e.source_url).filter(Boolean).slice(0, 3).join(' , ');
-      const got = [...fetched, ...searched].slice(0, 3).join(' , ');
-      const d = ' [v3 found ' + (fetched.size + searched.size) + ' pages: ' + (got || 'none').slice(0, 110) + ' | cited: ' + (cited || 'none').slice(0, 110) + ']';
-      console.log('REFUSED' + d);
-      const dbg = JSON.stringify((Array.isArray(steps0) ? steps0 : [steps0]).map(st => { const t = String((st && (st.type || st.role)) || ''); return /model_output|^text$/.test(t) ? { type: t, textLen: String(st.text || '').length } : st; })).slice(0, 3500);
-      throw new Error(d.trim() + ' DEBUG ' + dbg + ' The draft failed our checks: ' + errs.slice(0, 2).join('; '));
-    }
+    if (errs.length) throw new Error('The draft failed our checks: ' + errs.slice(0, 4).join('; '));
     if (!g.evidence.length) throw new Error('The agent returned no sources it actually retrieved, so nothing is shown. Try again.');
     g.research.provider = 'gemini';
     return g;
@@ -341,12 +349,9 @@ function limited(ip) {
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml' };
 
-let LASTDBG = null; // TEMPORARY debug: last Gemini reply with long strings trimmed
-function trunc(o, d) { d = d || 0; if (typeof o === 'string') return o.length > 140 ? o.slice(0, 140) + '…(' + o.length + ')' : o; if (Array.isArray(o)) return d > 7 ? '[..]' : o.slice(0, 12).map(x => trunc(x, d + 1)); if (o && typeof o === 'object') { if (d > 7) return '{..}'; const r = {}; for (const k of Object.keys(o).slice(0, 25)) r[k] = trunc(o[k], d + 1); return r; } return o; }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/api/health') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ ok: true, live: !!(KEY || GKEY) })); }
-  if (url.pathname === '/api/debug-last') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(LASTDBG || { none: true })); }
   if (url.pathname === '/api/generate' && req.method === 'POST') {
     let body = ''; for await (const c of req) { body += c; if (body.length > 4000) break; }
     let app = ''; try { app = String(JSON.parse(body).app || '').trim(); } catch {}
