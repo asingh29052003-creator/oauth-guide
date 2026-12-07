@@ -297,6 +297,13 @@ async function runGemini(app, emit) {
       const urls = JSON.stringify(st).match(/https:\/\/[^\s"'\\<>)]+/g) || [];
       urls.forEach(u => { u = u.replace(/[.,;]+$/, ''); if (/url_context/.test(t)) fetched.add(u); else searched.add(u); });
     });
+    // Search tools often return redirect links; follow them (no body read) to the real page address.
+    for (const u of [...searched, ...fetched].filter(u => /grounding-api-redirect|vertexaisearch|\/redirect/i.test(u)).slice(0, 25)) {
+      try {
+        const r = await fetch(u, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(6000) });
+        const loc = r.headers.get('location'); if (loc && /^https:\/\//.test(loc)) searched.add(loc);
+      } catch (e) {}
+    }
     stats.searches = q.size;
     q.forEach(x => emit({ type: 'status', kind: 'search', msg: 'Searched: ' + x }));
     fetched.forEach(u => emit({ type: 'status', kind: 'read', msg: 'Read: ' + u }));
@@ -311,7 +318,13 @@ async function runGemini(app, emit) {
     let raw; try { raw = JSON.parse(m ? m[1] : finalText.slice(finalText.indexOf('{'), finalText.lastIndexOf('}') + 1)); } catch { throw new Error('The agent’s reply was not a usable guide.'); }
     const g = finalize(raw, app, fetched, searched, stats);
     const errs = strictCheck(g);
-    if (errs.length) throw new Error('The draft failed our checks: ' + errs.slice(0, 5).join('; '));
+    if (errs.length) {
+      const cited = (raw.evidence || []).map(e => e && e.source_url).filter(Boolean).slice(0, 3).join(' , ');
+      const got = [...fetched, ...searched].slice(0, 3).join(' , ');
+      const d = ' [v3 found ' + (fetched.size + searched.size) + ' pages: ' + (got || 'none').slice(0, 110) + ' | cited: ' + (cited || 'none').slice(0, 110) + ']';
+      console.log('REFUSED' + d);
+      throw new Error(d.trim() + ' The draft failed our checks: ' + errs.slice(0, 2).join('; '));
+    }
     if (!g.evidence.length) throw new Error('The agent returned no sources it actually retrieved, so nothing is shown. Try again.');
     g.research.provider = 'gemini';
     return g;
