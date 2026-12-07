@@ -277,6 +277,7 @@ async function runGemini(app, emit) {
     });
     if (!res.ok) throw new Error('Gemini API ' + res.status + ': ' + (await res.text()).slice(0, 300));
     const j = await res.json();
+    LASTDBG = trunc(j);
     const q = new Set();
     walk(j, o => {
       const t = String(o.type || '');
@@ -340,9 +341,12 @@ function limited(ip) {
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml' };
 
+let LASTDBG = null; // TEMPORARY debug: last Gemini reply with long strings trimmed
+function trunc(o, d) { d = d || 0; if (typeof o === 'string') return o.length > 140 ? o.slice(0, 140) + '…(' + o.length + ')' : o; if (Array.isArray(o)) return d > 7 ? '[..]' : o.slice(0, 12).map(x => trunc(x, d + 1)); if (o && typeof o === 'object') { if (d > 7) return '{..}'; const r = {}; for (const k of Object.keys(o).slice(0, 25)) r[k] = trunc(o[k], d + 1); return r; } return o; }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/api/health') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ ok: true, live: !!(KEY || GKEY) })); }
+  if (url.pathname === '/api/debug-last') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(LASTDBG || { none: true })); }
   if (url.pathname === '/api/generate' && req.method === 'POST') {
     let body = ''; for await (const c of req) { body += c; if (body.length > 4000) break; }
     let app = ''; try { app = String(JSON.parse(body).app || '').trim(); } catch {}
