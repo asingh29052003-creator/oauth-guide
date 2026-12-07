@@ -288,10 +288,24 @@ async function runGemini(app, emit) {
       if (Array.isArray(o.queries)) o.queries.forEach(x => q.add(String(x)));
       if (Array.isArray(o.webSearchQueries)) o.webSearchQueries.forEach(x => q.add(String(x)));
     });
+    // Tool-result steps: harvest every https address inside any step that is NOT the model's own text.
+    // (The model's own output never counts as evidence that a page was retrieved.)
+    const steps0 = j.steps || j.outputs || j.output || [];
+    (Array.isArray(steps0) ? steps0 : [steps0]).forEach(st => {
+      const t = String((st && (st.type || st.role)) || '');
+      if (/model_output|^text$|thought|user_input|^model$/.test(t)) return;
+      const urls = JSON.stringify(st).match(/https:\/\/[^\s"'\\<>)]+/g) || [];
+      urls.forEach(u => { u = u.replace(/[.,;]+$/, ''); if (/url_context/.test(t)) fetched.add(u); else searched.add(u); });
+    });
     stats.searches = q.size;
     q.forEach(x => emit({ type: 'status', kind: 'search', msg: 'Searched: ' + x }));
     fetched.forEach(u => emit({ type: 'status', kind: 'read', msg: 'Read: ' + u }));
     emit({ type: 'status', kind: 'check', msg: 'Checking the draft against the rules…' });
+    if (!fetched.size && !searched.size) {
+      const shape = x => Array.isArray(x) ? '[' + (x.length ? shape(x[0]) : '') + ']' : (x && typeof x === 'object') ? '{' + Object.keys(x).slice(0, 12).map(k => k + ':' + shape(x[k])).join(',') + '}' : typeof x;
+      const msg = 'No retrieved pages found in the Gemini reply. Response shape: ' + shape(j.steps || j.outputs || j.output || j).slice(0, 700);
+      console.log(msg); throw new Error(msg);
+    }
     const finalText = geminiText(j);
     const m = finalText.match(/```json\s*([\s\S]*?)```/);
     let raw; try { raw = JSON.parse(m ? m[1] : finalText.slice(finalText.indexOf('{'), finalText.lastIndexOf('}') + 1)); } catch { throw new Error('The agent’s reply was not a usable guide.'); }
