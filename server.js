@@ -323,7 +323,8 @@ async function runGemini(app, emit) {
       const got = [...fetched, ...searched].slice(0, 3).join(' , ');
       const d = ' [v3 found ' + (fetched.size + searched.size) + ' pages: ' + (got || 'none').slice(0, 110) + ' | cited: ' + (cited || 'none').slice(0, 110) + ']';
       console.log('REFUSED' + d);
-      throw new Error(d.trim() + ' The draft failed our checks: ' + errs.slice(0, 2).join('; '));
+      const dbg = JSON.stringify((Array.isArray(steps0) ? steps0 : [steps0]).map(st => { const t = String((st && (st.type || st.role)) || ''); return /model_output|^text$/.test(t) ? { type: t, textLen: String(st.text || '').length } : st; })).slice(0, 3500);
+      throw new Error(d.trim() + ' DEBUG ' + dbg + ' The draft failed our checks: ' + errs.slice(0, 2).join('; '));
     }
     if (!g.evidence.length) throw new Error('The agent returned no sources it actually retrieved, so nothing is shown. Try again.');
     g.research.provider = 'gemini';
